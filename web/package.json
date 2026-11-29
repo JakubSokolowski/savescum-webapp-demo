@@ -1,0 +1,8 @@
+{
+  "name": "savescum-webapp-demo-web",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@savescum/sdk": "file:../vendor/savescum-sdk-0.1.0.tgz"
+  }
+}

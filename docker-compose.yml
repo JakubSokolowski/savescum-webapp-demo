@@ -1,0 +1,47 @@
+name: savescum-webapp-demo
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: secret
+      POSTGRES_DB: ledgerpay
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U app -d ledgerpay"]
+      interval: 250ms
+      timeout: 2s
+      retries: 60
+
+  web:
+    build:
+      context: .
+      dockerfile: web/Dockerfile
+    environment:
+      PORT: "3000"
+      DATABASE_URL: "postgres://app:secret@db:5432/ledgerpay"
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+
+  driver:
+    build:
+      context: .
+      dockerfile: driver/Dockerfile
+    environment:
+      WEB_URL: "http://web:3000"
+    depends_on:
+      web:
+        condition: service_started
+    labels:
+      savescum.role: driver
+      savescum.setup_complete: manual
+      savescum.faults.target: "false"
+
+volumes:
+  pgdata: {}
