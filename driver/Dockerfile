@@ -1,6 +1,6 @@
 FROM debian:bookworm-slim
 
-ARG BUN_VERSION=1.3.13
+ARG BUN_VERSION=1.4.5
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl unzip \
