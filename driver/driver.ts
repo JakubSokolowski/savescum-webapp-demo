@@ -1,4 +1,4 @@
-import * as sdk from "@savescum/sdk";
+import * as sdk from "@jakubsokolowski/savescum";
 
 const WEB_URL = (process.env.WEB_URL ?? "http://web:3000").replace(/\/+$/, "");
 const ACCOUNTS = ["alice", "bob"] as const;

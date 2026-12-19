@@ -10,9 +10,11 @@ RUN apt-get update \
     && rm -rf /tmp/bun /tmp/bun.zip /var/lib/apt/lists/*
 
 WORKDIR /app/web
-COPY vendor/savescum-sdk-0.1.0.tgz /app/vendor/savescum-sdk-0.1.0.tgz
-COPY web/package.json web/bun.lock ./
-RUN bun install --frozen-lockfile --production
+COPY vendor/jakubsokolowski-savescum-0.1.0.tgz /tmp/savescum-sdk.tgz
+RUN mkdir -p /app/web/node_modules/@jakubsokolowski/savescum \
+    && tar -xzf /tmp/savescum-sdk.tgz --strip-components=1 -C /app/web/node_modules/@jakubsokolowski/savescum \
+    && rm -f /tmp/savescum-sdk.tgz
+COPY web/package.json ./
 COPY web/server.ts ./server.ts
 
 EXPOSE 3000

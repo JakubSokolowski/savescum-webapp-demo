@@ -10,9 +10,11 @@ RUN apt-get update \
     && rm -rf /tmp/bun /tmp/bun.zip /var/lib/apt/lists/*
 
 WORKDIR /app/driver
-COPY vendor/savescum-sdk-0.1.0.tgz /app/vendor/savescum-sdk-0.1.0.tgz
-COPY driver/package.json driver/bun.lock ./
-RUN bun install --frozen-lockfile --production
+COPY vendor/jakubsokolowski-savescum-0.1.0.tgz /tmp/savescum-sdk.tgz
+RUN mkdir -p /app/driver/node_modules/@jakubsokolowski/savescum \
+    && tar -xzf /tmp/savescum-sdk.tgz --strip-components=1 -C /app/driver/node_modules/@jakubsokolowski/savescum \
+    && rm -f /tmp/savescum-sdk.tgz
+COPY driver/package.json ./
 COPY driver/driver.ts ./driver.ts
 
 ENTRYPOINT ["/bin/bun", "run", "/app/driver/driver.ts"]

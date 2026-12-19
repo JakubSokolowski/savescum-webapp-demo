@@ -1,5 +1,5 @@
 import { SQL } from "bun";
-import * as sdk from "@savescum/sdk";
+import * as sdk from "@jakubsokolowski/savescum";
 
 interface AccountRow {
   id: string;
