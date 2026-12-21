@@ -129,40 +129,61 @@ async function checkLedgerInvariants(context: string): Promise<{
   duplicateKeys: Array<{ idempotency_key: string; cnt: number }>;
   duplicatePayouts: Array<{ batch_id: number; cnt: number }>;
 }> {
-  const accounts = (await sql`
-    SELECT id, balance, hold, tier FROM accounts ORDER BY id
-  `) as AccountRow[];
-  const transfers = (await sql`
-    SELECT id, idempotency_key, from_account, to_account, amount, status
-    FROM transfers ORDER BY id
-  `) as TransferRow[];
-  const holds = (await sql`
-    SELECT id, account_id, amount, status FROM holds ORDER BY id
-  `) as HoldRow[];
-  const settlements = (await sql`
-    SELECT id, total_amount, transfer_count, status, lease_epoch, leased_at_ms
-    FROM settlement_batches ORDER BY id
-  `) as SettlementBatchRow[];
-  const payouts = (await sql`
-    SELECT id, batch_id, amount, lease_epoch FROM payouts ORDER BY id
-  `) as PayoutRow[];
-  const metaRows = (await sql`
-    SELECT initial_total, total_withdrawn FROM ledger_meta WHERE id = 1
-  `) as MetaRow[];
-  const duplicateKeys = (await sql`
-    SELECT idempotency_key, COUNT(*)::int AS cnt
-    FROM transfers
-    GROUP BY idempotency_key
-    HAVING COUNT(*) > 1
-    ORDER BY idempotency_key
-  `) as Array<{ idempotency_key: string; cnt: number }>;
-  const duplicatePayouts = (await sql`
-    SELECT batch_id, COUNT(*)::int AS cnt
-    FROM payouts
-    GROUP BY batch_id
-    HAVING COUNT(*) > 1
-    ORDER BY batch_id
-  `) as Array<{ batch_id: number; cnt: number }>;
+  const {
+    accounts,
+    transfers,
+    holds,
+    settlements,
+    payouts,
+    metaRows,
+    duplicateKeys,
+    duplicatePayouts,
+  } = await sql.begin("ISOLATION LEVEL REPEATABLE READ, READ ONLY", async (tx) => {
+    const accounts = (await tx`
+      SELECT id, balance, hold, tier FROM accounts ORDER BY id
+    `) as AccountRow[];
+    const transfers = (await tx`
+      SELECT id, idempotency_key, from_account, to_account, amount, status
+      FROM transfers ORDER BY id
+    `) as TransferRow[];
+    const holds = (await tx`
+      SELECT id, account_id, amount, status FROM holds ORDER BY id
+    `) as HoldRow[];
+    const settlements = (await tx`
+      SELECT id, total_amount, transfer_count, status, lease_epoch, leased_at_ms
+      FROM settlement_batches ORDER BY id
+    `) as SettlementBatchRow[];
+    const payouts = (await tx`
+      SELECT id, batch_id, amount, lease_epoch FROM payouts ORDER BY id
+    `) as PayoutRow[];
+    const metaRows = (await tx`
+      SELECT initial_total, total_withdrawn FROM ledger_meta WHERE id = 1
+    `) as MetaRow[];
+    const duplicateKeys = (await tx`
+      SELECT idempotency_key, COUNT(*)::int AS cnt
+      FROM transfers
+      GROUP BY idempotency_key
+      HAVING COUNT(*) > 1
+      ORDER BY idempotency_key
+    `) as Array<{ idempotency_key: string; cnt: number }>;
+    const duplicatePayouts = (await tx`
+      SELECT batch_id, COUNT(*)::int AS cnt
+      FROM payouts
+      GROUP BY batch_id
+      HAVING COUNT(*) > 1
+      ORDER BY batch_id
+    `) as Array<{ batch_id: number; cnt: number }>;
+    return {
+      accounts,
+      transfers,
+      holds,
+      settlements,
+      payouts,
+      metaRows,
+      duplicateKeys,
+      duplicatePayouts,
+    };
+  });
 
   let actualTotal = 0;
   let anyViolation = false;
@@ -553,48 +574,76 @@ async function handleRequest(req: Request): Promise<Response> {
       return jsonResponse({ error: "invalid_transfer_id" }, 400);
     }
 
-    const txRows = (await sql`
-      SELECT id, idempotency_key, from_account, to_account, amount, status
-      FROM transfers
-      WHERE id = ${transferId}
-    `) as TransferRow[];
-    if (txRows.length === 0) {
-      return jsonResponse({ error: "transfer_not_found" }, 404);
-    }
-    const transfer = txRows[0];
-    if (transfer.status !== "completed") {
-      return jsonResponse({ error: "transfer_not_reversible" }, 409);
-    }
-    const amount = Number(transfer.amount);
+    const reversed = await sql.begin(async (tx) => {
+      const txRows = (await tx`
+        SELECT id, idempotency_key, from_account, to_account, amount, status
+        FROM transfers
+        WHERE id = ${transferId}
+        FOR UPDATE
+      `) as TransferRow[];
+      if (txRows.length === 0) {
+        return { error: "transfer_not_found" as const };
+      }
+      const transfer = txRows[0];
+      if (transfer.status !== "completed") {
+        return { error: "transfer_not_reversible" as const };
+      }
+      const amount = Number(transfer.amount);
 
-    // Planted bug #3: non-transactional reversal credits the original sender
-    // before validating and debiting the recipient. If the recipient has already
-    // withdrawn funds (or if PostgreSQL drops between statements), the sender
-    // keeps the refund while the recipient is never debited, violating total
-    // ledger conservation.
-    await sql`
-      UPDATE accounts SET balance = balance + ${amount} WHERE id = ${transfer.from_account}
-    `;
-    const recipientRows = (await sql`
-      SELECT id, balance, hold, tier FROM accounts WHERE id = ${transfer.to_account}
-    `) as AccountRow[];
-    const recipientBalance = Number(recipientRows[0]?.balance ?? 0);
-    if (recipientBalance < amount) {
-      console.error(
-        `web: reversal id=${transferId} credited ${transfer.from_account} (+${amount}) then failed recipient=${transfer.to_account} balance=${recipientBalance}`
-      );
-      await checkLedgerInvariants(`reverse_${transferId}`);
-      return jsonResponse({ error: "insufficient_recipient_balance" }, 409);
+      const [firstAccount, secondAccount] =
+        transfer.from_account < transfer.to_account
+          ? [transfer.from_account, transfer.to_account]
+          : [transfer.to_account, transfer.from_account];
+      const firstRows = (await tx`
+        SELECT id, balance, hold, tier FROM accounts WHERE id = ${firstAccount} FOR UPDATE
+      `) as AccountRow[];
+      const secondRows = (await tx`
+        SELECT id, balance, hold, tier FROM accounts WHERE id = ${secondAccount} FOR UPDATE
+      `) as AccountRow[];
+      const recipient =
+        transfer.to_account === firstAccount ? firstRows[0] : secondRows[0];
+      const recipientBalance = Number(recipient?.balance ?? 0);
+      const recipientHold = Number(recipient?.hold ?? 0);
+      if (!recipient || recipientBalance - recipientHold < amount) {
+        return {
+          error: "insufficient_recipient_balance" as const,
+          recipientAccount: transfer.to_account,
+          recipientBalance,
+        };
+      }
+
+      await tx`
+        UPDATE accounts SET balance = balance - ${amount} WHERE id = ${transfer.to_account}
+      `;
+      await tx`
+        UPDATE accounts SET balance = balance + ${amount} WHERE id = ${transfer.from_account}
+      `;
+      await tx`
+        UPDATE transfers SET status = 'reversed' WHERE id = ${transferId}
+      `;
+      return {
+        transferId,
+        fromAccount: transfer.from_account,
+        toAccount: transfer.to_account,
+        amount,
+      };
+    });
+
+    if ("error" in reversed) {
+      if (reversed.error === "transfer_not_found") {
+        return jsonResponse({ error: reversed.error }, 404);
+      }
+      if (reversed.error === "insufficient_recipient_balance") {
+        console.log(
+          `web: reversal id=${transferId} rejected recipient=${reversed.recipientAccount} balance=${reversed.recipientBalance}`
+        );
+        await checkLedgerInvariants(`reverse_${transferId}`);
+      }
+      return jsonResponse({ error: reversed.error }, 409);
     }
 
-    await sql`
-      UPDATE accounts SET balance = balance - ${amount} WHERE id = ${transfer.to_account}
-    `;
-    await sql`
-      UPDATE transfers SET status = 'reversed' WHERE id = ${transferId}
-    `;
     console.log(
-      `web: reversed transfer id=${transferId} ${transfer.to_account}->${transfer.from_account} amount=${amount}`
+      `web: reversed transfer id=${transferId} ${reversed.toAccount}->${reversed.fromAccount} amount=${reversed.amount}`
     );
     sdk.explore("transfer_reversed", `tx_${transferId}`);
     return jsonResponse({ transferId, status: "reversed" }, 200);
