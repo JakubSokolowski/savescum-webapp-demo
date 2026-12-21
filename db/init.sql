@@ -43,11 +43,9 @@ CREATE TABLE payouts (
     lease_epoch INT NOT NULL
 );
 
--- Planted bug #5 (crash-recovery durability bug): UNLOGGED tables behave
--- identically to normal WAL-logged tables under every HTTP/SQL property-based
--- test, concurrency test, network fault, and clean shutdown, but PostgreSQL
--- silently truncates them during unclean SIGKILL crash recovery.
-CREATE UNLOGGED TABLE cashout_tickets (
+-- Cashout tickets must be WAL-logged so committed tickets survive unclean
+-- PostgreSQL crashes (SIGKILL / power loss) without being truncated on recovery.
+CREATE TABLE cashout_tickets (
     id SERIAL PRIMARY KEY,
     account_id TEXT NOT NULL REFERENCES accounts(id),
     amount INT NOT NULL,
