@@ -715,7 +715,8 @@ async function handleRequest(req: Request): Promise<Response> {
     // With no faults, this finishes well before the lease can expire. Under a
     // SIGSTOP pause or web<->db network delay/partition, elapsed time crosses
     // SETTLEMENT_LEASE_TTL_MS so a concurrent worker can reclaim epoch+1 while
-    // this handler still holds the stale lease epoch in memory.
+    // this handler still holds the stale lease epoch in memory. The fenced commit
+    // below rejects that stale epoch.
     await Bun.sleep(SETTLEMENT_DISBURSE_WORK_MS);
 
     // Async pre-commit read yields across the event loop and PostgreSQL pool so
@@ -723,17 +724,35 @@ async function handleRequest(req: Request): Promise<Response> {
     await sql`SELECT id, total_amount FROM settlement_batches WHERE id = ${batchId}`;
     await Bun.sleep(SETTLEMENT_POST_PAUSE_VERIFY_MS);
 
-    // Planted bug #4 (missing fencing token): commits the payout and marks the
-    // batch paid WITHOUT checking `AND lease_epoch = ${leaseOutcome.epoch}`!
-    await sql.begin(async (tx) => {
+    // The lease epoch is a fencing token: only the current lease holder may move
+    // the batch to paid. The guarded update takes the batch row lock, so a
+    // concurrent reclaim or commit is serialized against it, and the payout is
+    // only written when this worker still owns the lease.
+    const committed = await sql.begin(async (tx) => {
+      const fenced = (await tx`
+        UPDATE settlement_batches
+        SET status = 'paid'
+        WHERE id = ${batchId}
+          AND status = 'disbursing'
+          AND lease_epoch = ${leaseOutcome.epoch}
+        RETURNING id
+      `) as Array<{ id: number }>;
+      if (fenced.length === 0) {
+        return false;
+      }
       await tx`
         INSERT INTO payouts (batch_id, amount, lease_epoch)
         VALUES (${batchId}, ${leaseOutcome.amount}, ${leaseOutcome.epoch})
       `;
-      await tx`
-        UPDATE settlement_batches SET status = 'paid' WHERE id = ${batchId}
-      `;
+      return true;
     });
+    if (!committed) {
+      console.log(
+        `web: rejected stale settlement payout batch=${batchId} epoch=${leaseOutcome.epoch}`
+      );
+      sdk.reachable("settlement_stale_lease_fenced");
+      return jsonResponse({ error: "lease_lost" }, 409);
+    }
 
     const payoutCountRows = (await sql`
       SELECT COUNT(*)::int AS cnt, MIN(lease_epoch)::int AS min_e, MAX(lease_epoch)::int AS max_e
