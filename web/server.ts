@@ -448,10 +448,7 @@ async function handleRequest(req: Request): Promise<Response> {
       const acc = accRows[0];
       const balance = Number(acc.balance);
       const hold = Number(acc.hold);
-      // Planted bug #2: VIP accounts skip subtracting active authorization holds
-      // during withdrawal checks, allowing balance to dip below active holds so a
-      // subsequent hold capture drives accounts.balance negative in PostgreSQL.
-      const spendable = acc.tier === "vip" ? balance : balance - hold;
+      const spendable = balance - hold;
       if (spendable < amount) {
         return { error: "insufficient_balance" as const };
       }
@@ -553,48 +550,67 @@ async function handleRequest(req: Request): Promise<Response> {
       return jsonResponse({ error: "invalid_transfer_id" }, 400);
     }
 
-    const txRows = (await sql`
-      SELECT id, idempotency_key, from_account, to_account, amount, status
-      FROM transfers
-      WHERE id = ${transferId}
-    `) as TransferRow[];
-    if (txRows.length === 0) {
-      return jsonResponse({ error: "transfer_not_found" }, 404);
-    }
-    const transfer = txRows[0];
-    if (transfer.status !== "completed") {
-      return jsonResponse({ error: "transfer_not_reversible" }, 409);
-    }
-    const amount = Number(transfer.amount);
+    const reversed = await sql.begin(async (tx) => {
+      const txRows = (await tx`
+        SELECT id, idempotency_key, from_account, to_account, amount, status
+        FROM transfers
+        WHERE id = ${transferId}
+        FOR UPDATE
+      `) as TransferRow[];
+      if (txRows.length === 0) {
+        return { error: "transfer_not_found" as const };
+      }
+      const transfer = txRows[0];
+      if (transfer.status !== "completed") {
+        return { error: "transfer_not_reversible" as const };
+      }
+      const amount = Number(transfer.amount);
 
-    // Planted bug #3: non-transactional reversal credits the original sender
-    // before validating and debiting the recipient. If the recipient has already
-    // withdrawn funds (or if PostgreSQL drops between statements), the sender
-    // keeps the refund while the recipient is never debited, violating total
-    // ledger conservation.
-    await sql`
-      UPDATE accounts SET balance = balance + ${amount} WHERE id = ${transfer.from_account}
-    `;
-    const recipientRows = (await sql`
-      SELECT id, balance, hold, tier FROM accounts WHERE id = ${transfer.to_account}
-    `) as AccountRow[];
-    const recipientBalance = Number(recipientRows[0]?.balance ?? 0);
-    if (recipientBalance < amount) {
-      console.error(
-        `web: reversal id=${transferId} credited ${transfer.from_account} (+${amount}) then failed recipient=${transfer.to_account} balance=${recipientBalance}`
-      );
-      await checkLedgerInvariants(`reverse_${transferId}`);
-      return jsonResponse({ error: "insufficient_recipient_balance" }, 409);
+      const firstId =
+        transfer.from_account < transfer.to_account
+          ? transfer.from_account
+          : transfer.to_account;
+      const secondId =
+        transfer.from_account < transfer.to_account
+          ? transfer.to_account
+          : transfer.from_account;
+      const lockedRows = (await tx`
+        SELECT id, balance, hold, tier
+        FROM accounts
+        WHERE id = ${firstId} OR id = ${secondId}
+        ORDER BY id
+        FOR UPDATE
+      `) as AccountRow[];
+      const recipient = lockedRows.find((r) => r.id === transfer.to_account);
+      const recipientBalance = Number(recipient?.balance ?? 0);
+      const recipientHold = Number(recipient?.hold ?? 0);
+      if (recipientBalance - recipientHold < amount) {
+        return { error: "insufficient_recipient_balance" as const };
+      }
+
+      await tx`
+        UPDATE accounts SET balance = balance - ${amount} WHERE id = ${transfer.to_account}
+      `;
+      await tx`
+        UPDATE accounts SET balance = balance + ${amount} WHERE id = ${transfer.from_account}
+      `;
+      await tx`
+        UPDATE transfers SET status = 'reversed' WHERE id = ${transferId}
+      `;
+      return {
+        fromAccount: transfer.from_account,
+        toAccount: transfer.to_account,
+        amount,
+      };
+    });
+
+    if ("error" in reversed) {
+      const status = reversed.error === "transfer_not_found" ? 404 : 409;
+      return jsonResponse({ error: reversed.error }, status);
     }
 
-    await sql`
-      UPDATE accounts SET balance = balance - ${amount} WHERE id = ${transfer.to_account}
-    `;
-    await sql`
-      UPDATE transfers SET status = 'reversed' WHERE id = ${transferId}
-    `;
     console.log(
-      `web: reversed transfer id=${transferId} ${transfer.to_account}->${transfer.from_account} amount=${amount}`
+      `web: reversed transfer id=${transferId} ${reversed.toAccount}->${reversed.fromAccount} amount=${reversed.amount}`
     );
     sdk.explore("transfer_reversed", `tx_${transferId}`);
     return jsonResponse({ transferId, status: "reversed" }, 200);
