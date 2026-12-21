@@ -38,7 +38,7 @@ CREATE TABLE settlement_batches (
 
 CREATE TABLE payouts (
     id SERIAL PRIMARY KEY,
-    batch_id INT NOT NULL REFERENCES settlement_batches(id),
+    batch_id INT NOT NULL UNIQUE REFERENCES settlement_batches(id),
     amount INT NOT NULL,
     lease_epoch INT NOT NULL
 );

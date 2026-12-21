@@ -723,17 +723,36 @@ async function handleRequest(req: Request): Promise<Response> {
     await sql`SELECT id, total_amount FROM settlement_batches WHERE id = ${batchId}`;
     await Bun.sleep(SETTLEMENT_POST_PAUSE_VERIFY_MS);
 
-    // Planted bug #4 (missing fencing token): commits the payout and marks the
-    // batch paid WITHOUT checking `AND lease_epoch = ${leaseOutcome.epoch}`!
-    await sql.begin(async (tx) => {
+    // Fence the payout commit on the leased epoch so a stale worker whose lease
+    // was reclaimed cannot insert a duplicate payout or overwrite batch state.
+    const commitOutcome = await sql.begin(async (tx) => {
+      const updated = (await tx`
+        UPDATE settlement_batches
+        SET status = 'paid'
+        WHERE id = ${batchId}
+          AND status = 'disbursing'
+          AND lease_epoch = ${leaseOutcome.epoch}
+        RETURNING id
+      `) as Array<{ id: number }>;
+      if (updated.length === 0) {
+        return { stale: true as const };
+      }
       await tx`
         INSERT INTO payouts (batch_id, amount, lease_epoch)
         VALUES (${batchId}, ${leaseOutcome.amount}, ${leaseOutcome.epoch})
       `;
-      await tx`
-        UPDATE settlement_batches SET status = 'paid' WHERE id = ${batchId}
-      `;
+      return { stale: false as const };
     });
+
+    if (commitOutcome.stale) {
+      console.log(
+        `web: rejected stale settlement payout batch=${batchId} epoch=${leaseOutcome.epoch}`
+      );
+      return jsonResponse(
+        { error: "stale_lease_epoch", batchId, epoch: leaseOutcome.epoch },
+        409
+      );
+    }
 
     const payoutCountRows = (await sql`
       SELECT COUNT(*)::int AS cnt, MIN(lease_epoch)::int AS min_e, MAX(lease_epoch)::int AS max_e
