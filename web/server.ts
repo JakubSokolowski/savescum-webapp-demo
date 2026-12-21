@@ -723,17 +723,27 @@ async function handleRequest(req: Request): Promise<Response> {
     await sql`SELECT id, total_amount FROM settlement_batches WHERE id = ${batchId}`;
     await Bun.sleep(SETTLEMENT_POST_PAUSE_VERIFY_MS);
 
-    // Planted bug #4 (missing fencing token): commits the payout and marks the
-    // batch paid WITHOUT checking `AND lease_epoch = ${leaseOutcome.epoch}`!
-    await sql.begin(async (tx) => {
+    // Finalize only while this worker owns the lease. If the payout insert
+    // fails, the transaction also rolls back the transition to paid.
+    const paid = await sql.begin(async (tx) => {
+      const updated = await tx`
+        UPDATE settlement_batches
+        SET status = 'paid'
+        WHERE id = ${batchId} AND status = 'disbursing' AND lease_epoch = ${leaseOutcome.epoch}
+        RETURNING id
+      `;
+      if (updated.length === 0) {
+        return false;
+      }
       await tx`
         INSERT INTO payouts (batch_id, amount, lease_epoch)
         VALUES (${batchId}, ${leaseOutcome.amount}, ${leaseOutcome.epoch})
       `;
-      await tx`
-        UPDATE settlement_batches SET status = 'paid' WHERE id = ${batchId}
-      `;
+      return true;
     });
+    if (!paid) {
+      return jsonResponse({ error: "lease_lost" }, 409);
+    }
 
     const payoutCountRows = (await sql`
       SELECT COUNT(*)::int AS cnt, MIN(lease_epoch)::int AS min_e, MAX(lease_epoch)::int AS max_e
