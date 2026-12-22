@@ -129,6 +129,15 @@ async function runFreshTransfer(): Promise<void> {
     console.log(
       `driver: transfer uncertain key=${idempotencyKey} status=${res.status}, queueing retry`
     );
+    const audit = await callApi("GET", "/audit", undefined, 400);
+    if (audit.ok && audit.status === 200 && audit.json && Array.isArray(audit.json.transfers)) {
+      const committed = (audit.json.transfers as Array<Record<string, unknown>>).some(
+        (t) => t.idempotencyKey === idempotencyKey || t.idempotency_key === idempotencyKey
+      );
+      sdk.always("no_failed_transfer_committed", !committed, {
+        message: `key=${idempotencyKey}_status=${res.status}_committed_after_timeout`,
+      });
+    }
     if (retryQueue.length < 4) {
       retryQueue.push({ idempotencyKey, from, to, amount, attempts: 1 });
     }
