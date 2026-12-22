@@ -7,7 +7,7 @@ CREATE TABLE accounts (
 
 CREATE TABLE transfers (
     id SERIAL PRIMARY KEY,
-    idempotency_key TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
     from_account TEXT NOT NULL REFERENCES accounts(id),
     to_account TEXT NOT NULL REFERENCES accounts(id),
     amount INT NOT NULL,

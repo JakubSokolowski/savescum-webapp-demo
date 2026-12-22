@@ -75,11 +75,9 @@ const sql = new SQL({
   connectionTimeout: 2,
 });
 
-// Planted bug #1: idempotency keys are tracked only in process memory instead
-// of enforced via a UNIQUE constraint in PostgreSQL. If this server is killed
-// and restarted after committing a transfer (or while replying), a client retry
-// with the same idempotencyKey charges the sender and credits the recipient
-// a second time.
+// In-memory read-through cache for already-committed transfers. Authoritative
+// deduplication is enforced inside PostgreSQL via UNIQUE(idempotency_key) and
+// transactional lookup/insert so concurrent retries and restarts cannot double-charge.
 const processedTransfers = new Map<string, CachedTransfer>();
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -290,18 +288,66 @@ async function handleRequest(req: Request): Promise<Response> {
     }
 
     const committed = await sql.begin(async (tx) => {
-      const fromRows = (await tx`
-        SELECT id, balance, hold, tier FROM accounts WHERE id = ${from} FOR UPDATE
+      await tx`SELECT pg_advisory_xact_lock(hashtextextended(${idempotencyKey}::text, 0::bigint))`;
+
+      const existingRows = (await tx`
+        SELECT id, idempotency_key, from_account, to_account, amount, status
+        FROM transfers
+        WHERE idempotency_key = ${idempotencyKey}
+      `) as TransferRow[];
+      if (existingRows.length > 0) {
+        const existing = existingRows[0];
+        return {
+          deduplicated: true as const,
+          transfer: {
+            transferId: Number(existing.id),
+            idempotencyKey: existing.idempotency_key,
+            from: existing.from_account,
+            to: existing.to_account,
+            amount: Number(existing.amount),
+          },
+        };
+      }
+
+      const lockOrder = from < to ? [from, to] : [to, from];
+      const lockedRows = (await tx`
+        SELECT id, balance, hold, tier
+        FROM accounts
+        WHERE id = ${lockOrder[0]} OR id = ${lockOrder[1]}
+        ORDER BY id
+        FOR UPDATE
       `) as AccountRow[];
-      const toRows = (await tx`
-        SELECT id, balance, hold, tier FROM accounts WHERE id = ${to} FOR UPDATE
-      `) as AccountRow[];
-      if (fromRows.length === 0 || toRows.length === 0) {
+      const sender = lockedRows.find((r) => r.id === from);
+      const recipient = lockedRows.find((r) => r.id === to);
+      if (!sender || !recipient) {
         return { error: "account_not_found" as const };
       }
-      const sender = fromRows[0];
       if (Number(sender.balance) - Number(sender.hold) < amount) {
         return { error: "insufficient_funds" as const };
+      }
+      const inserted = (await tx`
+        INSERT INTO transfers (idempotency_key, from_account, to_account, amount, status)
+        VALUES (${idempotencyKey}, ${from}, ${to}, ${amount}, 'completed')
+        ON CONFLICT (idempotency_key) DO NOTHING
+        RETURNING id
+      `) as Array<{ id: number }>;
+      if (inserted.length === 0) {
+        const racedRows = (await tx`
+          SELECT id, idempotency_key, from_account, to_account, amount, status
+          FROM transfers
+          WHERE idempotency_key = ${idempotencyKey}
+        `) as TransferRow[];
+        const existing = racedRows[0];
+        return {
+          deduplicated: true as const,
+          transfer: {
+            transferId: Number(existing.id),
+            idempotencyKey: existing.idempotency_key,
+            from: existing.from_account,
+            to: existing.to_account,
+            amount: Number(existing.amount),
+          },
+        };
       }
       await tx`
         UPDATE accounts SET balance = balance - ${amount} WHERE id = ${from}
@@ -309,12 +355,16 @@ async function handleRequest(req: Request): Promise<Response> {
       await tx`
         UPDATE accounts SET balance = balance + ${amount} WHERE id = ${to}
       `;
-      const inserted = (await tx`
-        INSERT INTO transfers (idempotency_key, from_account, to_account, amount, status)
-        VALUES (${idempotencyKey}, ${from}, ${to}, ${amount}, 'completed')
-        RETURNING id
-      `) as Array<{ id: number }>;
-      return { transferId: Number(inserted[0].id) };
+      return {
+        deduplicated: false as const,
+        transfer: {
+          transferId: Number(inserted[0].id),
+          idempotencyKey,
+          from,
+          to,
+          amount,
+        },
+      };
     });
 
     if ("error" in committed) {
@@ -322,14 +372,13 @@ async function handleRequest(req: Request): Promise<Response> {
       return jsonResponse({ error: committed.error }, status);
     }
 
-    const result: CachedTransfer = {
-      transferId: committed.transferId,
-      idempotencyKey,
-      from,
-      to,
-      amount,
-    };
+    const result: CachedTransfer = committed.transfer;
     processedTransfers.set(idempotencyKey, result);
+    if (committed.deduplicated) {
+      sdk.reachable("transfer_idempotent_db_hit");
+      sdk.always("no_duplicate_transfer_charge", true);
+      return jsonResponse({ ...result, deduplicated: true }, 200);
+    }
     console.log(
       `web: committed transfer id=${result.transferId} key=${idempotencyKey} ${from}->${to} amount=${amount}`
     );
