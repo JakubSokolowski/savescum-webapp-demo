@@ -29,19 +29,5 @@ services:
     ports:
       - "3000:3000"
 
-  driver:
-    build:
-      context: .
-      dockerfile: driver/Dockerfile
-    environment:
-      WEB_URL: "http://web:3000"
-    depends_on:
-      web:
-        condition: service_started
-    labels:
-      savescum.role: driver
-      savescum.setup_complete: manual
-      savescum.faults.target: "false"
-
 volumes:
   pgdata: {}
