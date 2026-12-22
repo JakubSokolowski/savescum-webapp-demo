@@ -58,7 +58,25 @@ async function waitForWebReady(): Promise<void> {
 await waitForWebReady();
 sdk.setupComplete();
 await sdk.flush();
-console.log("driver: setup_complete sent, entering randomized workload loop");
+console.log("driver: setup_complete sent, running post-startup audit");
+const postAudit = await callApi("GET", "/audit", undefined, 400);
+if (postAudit.ok && postAudit.json) {
+  const accounts = postAudit.json.accounts as Array<Record<string, unknown>> | undefined;
+  const total = Array.isArray(accounts)
+    ? accounts.reduce((sum, a) => sum + Number(a.balance ?? 0), 0)
+    : -1;
+  sdk.always("soak_audit_pool_budget", total === 999, {
+    message: `expected=999_actual=${total}`,
+  });
+  sdk.sometimes("soak_reconcile_checkpoint", total === 999, {
+    message: `pool=${total}`,
+  });
+}
+await sdk.flush();
+// Regression: workload stalls waiting on non-existent ready endpoint instead of running operations
+while (true) {
+  await Bun.sleep(500);
+}
 
 let transferSeq = 0;
 const retryQueue: PendingTransfer[] = [];
