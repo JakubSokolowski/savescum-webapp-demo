@@ -448,10 +448,7 @@ async function handleRequest(req: Request): Promise<Response> {
       const acc = accRows[0];
       const balance = Number(acc.balance);
       const hold = Number(acc.hold);
-      // Planted bug #2: VIP accounts skip subtracting active authorization holds
-      // during withdrawal checks, allowing balance to dip below active holds so a
-      // subsequent hold capture drives accounts.balance negative in PostgreSQL.
-      const spendable = acc.tier === "vip" ? balance : balance - hold;
+      const spendable = balance - hold;
       if (spendable < amount) {
         return { error: "insufficient_balance" as const };
       }
@@ -575,21 +572,24 @@ async function handleRequest(req: Request): Promise<Response> {
     await sql`
       UPDATE accounts SET balance = balance + ${amount} WHERE id = ${transfer.from_account}
     `;
-    const recipientRows = (await sql`
-      SELECT id, balance, hold, tier FROM accounts WHERE id = ${transfer.to_account}
-    `) as AccountRow[];
-    const recipientBalance = Number(recipientRows[0]?.balance ?? 0);
-    if (recipientBalance < amount) {
+    const debited = (await sql`
+      UPDATE accounts
+      SET balance = balance - ${amount}
+      WHERE id = ${transfer.to_account} AND balance - hold >= ${amount}
+      RETURNING balance
+    `) as Array<{ balance: number }>;
+    if (debited.length === 0) {
+      const recipientRows = (await sql`
+        SELECT id, balance, hold, tier FROM accounts WHERE id = ${transfer.to_account}
+      `) as AccountRow[];
+      const recipientBalance = Number(recipientRows[0]?.balance ?? 0);
+      const recipientHold = Number(recipientRows[0]?.hold ?? 0);
       console.error(
-        `web: reversal id=${transferId} credited ${transfer.from_account} (+${amount}) then failed recipient=${transfer.to_account} balance=${recipientBalance}`
+        `web: reversal id=${transferId} credited ${transfer.from_account} (+${amount}) then failed recipient=${transfer.to_account} balance=${recipientBalance} hold=${recipientHold}`
       );
       await checkLedgerInvariants(`reverse_${transferId}`);
       return jsonResponse({ error: "insufficient_recipient_balance" }, 409);
     }
-
-    await sql`
-      UPDATE accounts SET balance = balance - ${amount} WHERE id = ${transfer.to_account}
-    `;
     await sql`
       UPDATE transfers SET status = 'reversed' WHERE id = ${transferId}
     `;

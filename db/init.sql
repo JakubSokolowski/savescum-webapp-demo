@@ -1,8 +1,9 @@
 CREATE TABLE accounts (
     id TEXT PRIMARY KEY,
-    balance INT NOT NULL,
-    hold INT NOT NULL DEFAULT 0,
-    tier TEXT NOT NULL DEFAULT 'standard'
+    balance INT NOT NULL CHECK (balance >= 0),
+    hold INT NOT NULL DEFAULT 0 CHECK (hold >= 0),
+    tier TEXT NOT NULL DEFAULT 'standard',
+    CHECK (balance >= hold)
 );
 
 CREATE TABLE transfers (
